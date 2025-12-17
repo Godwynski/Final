@@ -4,7 +4,7 @@ import { useRef, useState, useEffect, useCallback } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
 import * as THREE from "three";
 import { RPC, getState as getPlayroomState } from "playroomkit";
-import { 
+import {
     WeaponType,
     WEAPON_SWAY_X_AMPLITUDE,
     WEAPON_SWAY_Y_AMPLITUDE,
@@ -13,24 +13,26 @@ import {
     WEAPON_OFFSET_X,
     WEAPON_OFFSET_Y,
     WEAPON_OFFSET_Z,
-    COLOR_WEAPON,
     PLAYER_START_HEALTH,
-    DEFAULT_FOV
+    DEFAULT_FOV,
+    COLOR_WEAPON
 } from "@/components/game/constants";
 import { useCombatStore } from "@/components/game/combatStore";
 import { useInventoryStore } from "@/components/game/inventoryStore";
 import { WEAPON_CONFIGS } from "@/components/game/weaponTypes";
+import { BulletTracer } from "@/components/game/BulletTracer";
 
 export const Weapon = () => {
     const groupRef = useRef<THREE.Group>(null);
+    const muzzleRef = useRef<THREE.Mesh>(null);
     const { camera, scene } = useThree();
-    
+
     // Inventory and weapon state
-    const { 
-        currentWeapon, 
-        isADS, 
-        switchWeapon, 
-        setADS, 
+    const {
+        currentWeapon,
+        isADS,
+        switchWeapon,
+        setADS,
         availableWeapons,
         shoot: shootFromStore,
         startReload,
@@ -40,13 +42,26 @@ export const Weapon = () => {
         setCooldown
     } = useInventoryStore();
     const weaponStats = WEAPON_CONFIGS[currentWeapon];
-    
-    // Recoil state
-    const [recoil, setRecoil] = useState(0);
-    
+
+    // Recoil state (visual only)
+    const [recoil, setRecoil] = useState({ x: 0, y: 0 });
+
+    // Tracer state
+    const [tracers, setTracers] = useState<Array<{ id: number; start: THREE.Vector3; end: THREE.Vector3 }>>([]);
+    const tracerIdRef = useRef(0);
+
+    const addTracer = useCallback((start: THREE.Vector3, end: THREE.Vector3) => {
+        const id = tracerIdRef.current++;
+        setTracers(prev => [...prev, { id, start, end }]);
+    }, []);
+
+    const removeTracer = (id: number) => {
+        setTracers(prev => prev.filter(t => t.id !== id));
+    };
+
     // Combat store for UI feedback
     const { registerHit, setCooldown: setCombatCooldown } = useCombatStore();
-    
+
     // Cooldown tracking
     const lastShotTime = useRef(0);
     const canShoot = useRef(true);
@@ -127,7 +142,7 @@ export const Weapon = () => {
             const animateFov = () => {
                 if (camera instanceof THREE.PerspectiveCamera) {
                     const newFov = THREE.MathUtils.lerp(camera.fov, targetFov, 0.1);
-                    
+
                     if (Math.abs(newFov - targetFov) > 0.01) {
                         camera.fov = newFov;
                         camera.updateProjectionMatrix();
@@ -138,9 +153,9 @@ export const Weapon = () => {
                     }
                 }
             };
-            
+
             animateFov();
-            
+
             return () => {
                 if (animationFrameId) {
                     cancelAnimationFrame(animationFrameId);
@@ -155,77 +170,106 @@ export const Weapon = () => {
             reloadStartTime.current = performance.now() / 1000;
         }
     }, [isReloading]);
-    
+
     const shoot = useCallback(() => {
         // Check cooldown and ammo
         if (!canShoot.current) return;
-        
+
         // Try to shoot (will fail if out of ammo or reloading)
         const didShoot = shootFromStore();
         if (!didShoot) return;
-        
+
         canShoot.current = false;
         // Use clock time from useFrame for consistency
         lastShotTime.current = clockTimeRef.current;
         
-        setRecoil(weaponStats.recoilForce);
+        // Apply random recoil
+        setRecoil({
+            x: (Math.random() - 0.5) * weaponStats.recoilForce,
+            y: weaponStats.recoilForce
+        });
+        
+        // Camera Recoil (Pitch up) - DISABLED to fix rotation drift
+        // const recoilPitch = weaponStats.recoilForce * 0.5;
+        // camera.rotation.x += recoilPitch;
 
         // Raycast from camera
         const raycaster = new THREE.Raycaster();
         raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
         const intersects = raycaster.intersectObjects(scene.children, true);
-        
+
         let hitTarget: THREE.Object3D | null = null;
-        
+        let hitPoint: THREE.Vector3 | null = null;
+
         // Find first valid target (not the weapon itself, not the player)
         for (const intersect of intersects) {
             const obj = intersect.object;
-            
+
             // Skip if it's part of the weapon group
             if (groupRef.current && (obj === groupRef.current || obj.parent === groupRef.current)) {
                 continue;
             }
-            
+
             // Check if it's a target or player
             if (obj.userData.onHit || obj.userData.playerId) {
                 hitTarget = obj;
+                hitPoint = intersect.point;
                 break;
             } else {
                 // We hit something else (wall/obstacle) - stop here, shot is blocked
-                console.log("Shot blocked by:", obj.type);
+                hitPoint = intersect.point; 
                 break;
             }
         }
+
+        // Add bullet tracer visuals
+        // Tracer Start: Use Muzzle World Position
+        const tracerStart = new THREE.Vector3();
+        if (muzzleRef.current) {
+            muzzleRef.current.getWorldPosition(tracerStart);
+        } else {
+            // Fallback to camera pos
+            tracerStart.copy(camera.position);
+             const direction = new THREE.Vector3();
+             camera.getWorldDirection(direction);
+             tracerStart.add(direction.multiplyScalar(0.5));
+        }
         
+        const direction = new THREE.Vector3();
+        camera.getWorldDirection(direction);
+        
+        // If no hit, tracer goes far into the distance
+        const tracerEnd = hitPoint || tracerStart.clone().add(direction.multiplyScalar(100));
+        addTracer(tracerStart, tracerEnd);
+
+
         if (hitTarget) {
-            console.log("Raycast hit:", hitTarget.type, hitTarget.userData);
-            
             if (hitTarget.userData.onHit) {
                  hitTarget.userData.onHit();
                  // Register hit for targets (always a "kill" since they get destroyed)
+                 // NOTE: For bots, onHit might not mean kill immediately.
+                 // We should check what onHit returns or how we know if it was a kill.
+                 // For now, registerHit(true) is mostly for hitmarker.
                  registerHit(true);
             }
             else if (hitTarget.userData.playerId) {
-                console.log("Hit player:", hitTarget.userData.playerId);
                 const victimId = hitTarget.userData.playerId;
                 // Include attacker position for directional damage indicator
                 const attackerPos = { x: camera.position.x, y: camera.position.y, z: camera.position.z };
                 RPC.call("damage", { victimId, amount: weaponStats.damage, attackerPos }, RPC.Mode.ALL);
-                
-                // Check if this will be a kill (get victim's current health)
+
+                // Check if this will be a kill (client side prediction)
                 const players = getPlayroomState("players") || {};
                 const victimHealth = players[victimId]?.health ?? PLAYER_START_HEALTH;
                 const isKill = victimHealth - weaponStats.damage <= 0;
                 registerHit(isKill);
             }
-        } else {
-             console.log("Missed or blocked");
         }
-    }, [camera, scene, registerHit, weaponStats, shootFromStore]);
+    }, [camera, scene, registerHit, weaponStats, shootFromStore, addTracer]);
 
     useFrame((state, delta) => {
         if (!groupRef.current) return;
-        
+
         // Store current clock time for shoot function
         clockTimeRef.current = state.clock.getElapsedTime();
 
@@ -236,21 +280,30 @@ export const Weapon = () => {
         // Apply recoil offset
         const weaponMesh = groupRef.current.children[0];
         if (weaponMesh) {
+            // Recover recoil
+            if (Math.abs(recoil.x) > 0.001 || Math.abs(recoil.y) > 0.001) {
+                setRecoil(prev => ({
+                    x: THREE.MathUtils.lerp(prev.x, 0, weaponStats.recoilRecovery * delta),
+                    y: THREE.MathUtils.lerp(prev.y, 0, weaponStats.recoilRecovery * delta)
+                }));
+            }
+            
              // Sway (reduced when ADS or reloading)
             const swayMultiplier = (isADS || isReloading) ? 0.2 : 1;
             const t = state.clock.getElapsedTime();
-            
+
             // Calculate target position based on ADS state
             // When ADS: center the weapon (X=0, Y slightly lower)
             // When not ADS: offset to the right side
-            const targetX = isADS ? 0 : WEAPON_OFFSET_X;
-            const targetY = isADS ? -0.2 : WEAPON_OFFSET_Y;
-            
+            // Add recoil to target position
+            const targetX = (isADS ? 0 : WEAPON_OFFSET_X) + recoil.x;
+            const targetY = (isADS ? -0.2 : WEAPON_OFFSET_Y) + recoil.y;
+
             // Smooth transition to target position
             const currentX = weaponMesh.position.x;
             const currentY = weaponMesh.position.y;
             const lerpSpeed = 8; // Speed of ADS transition
-            
+
             weaponMesh.position.x = THREE.MathUtils.lerp(
                 currentX,
                 targetX + Math.sin(t * WEAPON_SWAY_X_SPEED) * WEAPON_SWAY_X_AMPLITUDE * swayMultiplier,
@@ -262,11 +315,7 @@ export const Weapon = () => {
                 delta * lerpSpeed
             );
             
-            // Recoil recovery
-            if (recoil > 0) {
-                setRecoil(Math.max(0, recoil - delta * weaponStats.recoilRecovery));
-            }
-            weaponMesh.position.z = WEAPON_OFFSET_Z + recoil;
+            weaponMesh.position.z = WEAPON_OFFSET_Z + recoil.y;
         }
         
         // Handle reload progress
@@ -326,11 +375,52 @@ export const Weapon = () => {
     
     return (
         <group ref={groupRef}>
-             {/* Gun Model (Simple Box) */}
-             <mesh position={[WEAPON_OFFSET_X, WEAPON_OFFSET_Y, WEAPON_OFFSET_Z]}>
-                <boxGeometry args={[0.1, 0.1, 0.5]} />
-                <meshStandardMaterial color={COLOR_WEAPON} />
-             </mesh>
+             {/* Visual Weapon Model */}
+             <group position={[WEAPON_OFFSET_X, WEAPON_OFFSET_Y, WEAPON_OFFSET_Z]}>
+                {/* Main Body */}
+                <mesh castShadow receiveShadow>
+                    <boxGeometry args={[0.1, 0.15, 0.4]} />
+                    <meshStandardMaterial color={COLOR_WEAPON} />
+                </mesh>
+                
+                {/* Barrel (Muzzle) */}
+                <mesh ref={muzzleRef} position={[0, 0.05, -0.3]} rotation={[Math.PI / 2, 0, 0]} castShadow receiveShadow>
+                    <cylinderGeometry args={[0.03, 0.03, 0.4, 8]} />
+                    <meshStandardMaterial color="#333" />
+                </mesh>
+                
+                {/* Grip */}
+                <mesh position={[0, -0.15, 0.1]} rotation={[0.2, 0, 0]} castShadow receiveShadow>
+                    <boxGeometry args={[0.08, 0.2, 0.1]} />
+                    <meshStandardMaterial color="#222" />
+                </mesh>
+                
+                {/* Scope (if Sniper) */}
+                {weaponStats.type === WeaponType.SNIPER && (
+                    <mesh position={[0, 0.12, -0.1]} rotation={[Math.PI / 2, 0, 0]}>
+                        <cylinderGeometry args={[0.04, 0.05, 0.3, 8]} />
+                        <meshStandardMaterial color="#111" />
+                    </mesh>
+                )}
+                
+                {/* Mag (if AR) */}
+                {weaponStats.type === WeaponType.ASSAULT_RIFLE && (
+                    <mesh position={[0, -0.1, -0.1]}>
+                        <boxGeometry args={[0.08, 0.2, 0.15]} />
+                        <meshStandardMaterial color="#222" />
+                    </mesh>
+                )}
+            </group>
+
+            {/* Render Bullet Tracers */}
+            {tracers.map(t => (
+                <BulletTracer 
+                    key={t.id} 
+                    start={t.start} 
+                    end={t.end} 
+                    onComplete={() => removeTracer(t.id)} 
+                />
+            ))}
         </group>
     );
 };

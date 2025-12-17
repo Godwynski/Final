@@ -162,7 +162,20 @@ export const Player = () => {
         if (right) direction.add(rightDir);
         if (left) direction.sub(rightDir);
         
-        direction.normalize().multiplyScalar(PLAYER_SPEED);
+        // Check for speed boost
+        let speedMultiplier = 1;
+        const speedBoost = myPlayer().getState("speedBoost");
+        if (speedBoost && speedBoost.active) {
+            // Check if boost is still active
+            if (Date.now() < speedBoost.endTime) {
+                speedMultiplier = speedBoost.multiplier;
+            } else {
+                // Boost expired, clear it
+                myPlayer().setState("speedBoost", { active: false, multiplier: 1, endTime: 0 });
+            }
+        }
+        
+        direction.normalize().multiplyScalar(PLAYER_SPEED * speedMultiplier);
 
         rigidBodyRef.current.setLinvel({ x: direction.x, y: velocity.y, z: direction.z }, true);
 

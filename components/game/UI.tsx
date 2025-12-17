@@ -81,6 +81,25 @@ export const UI = () => {
   
   // ADS state and current weapon from inventory
   const { isADS, currentWeapon } = useInventoryStore();
+  
+  // Speed boost state
+  const [speedBoostTimeLeft, setSpeedBoostTimeLeft] = useState(0);
+  
+  // Check for speed boost and calculate time remaining
+  useEffect(() => {
+    const checkSpeedBoost = () => {
+      const speedBoost = me?.getState("speedBoost");
+      if (speedBoost && speedBoost.active && Date.now() < speedBoost.endTime) {
+        const timeLeft = Math.ceil((speedBoost.endTime - Date.now()) / 1000);
+        setSpeedBoostTimeLeft(timeLeft);
+      } else {
+        setSpeedBoostTimeLeft(0);
+      }
+    };
+    
+    const interval = setInterval(checkSpeedBoost, 100);
+    return () => clearInterval(interval);
+  }, [me]);
 
 
   // Calculate damage direction from attacker position
@@ -403,6 +422,21 @@ export const UI = () => {
               Health: {health}
             </span>
         </div>
+        
+        {/* Speed Boost Indicator */}
+        {speedBoostTimeLeft > 0 && (
+          <div className="absolute bottom-20 left-4 text-white text-xl font-bold bg-gradient-to-r from-orange-500/40 to-yellow-500/40 p-3 rounded-xl backdrop-blur-sm border-2 border-orange-400/60 animate-pulse"
+            style={{ boxShadow: '0 0 20px rgba(251, 146, 60, 0.5)' }}
+          >
+            <div className="flex items-center gap-2">
+              <span className="text-2xl">⚡</span>
+              <div>
+                <div className="text-orange-200 text-sm">SPEED BOOST</div>
+                <div className="text-yellow-300">{speedBoostTimeLeft}s</div>
+              </div>
+            </div>
+          </div>
+        )}
         
         {/* Weapon Inventory */}
         <WeaponInventoryUI />
