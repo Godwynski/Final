@@ -1,0 +1,336 @@
+"use client";
+
+import { useRef, useState, useEffect, useCallback } from "react";
+import { useFrame, useThree } from "@react-three/fiber";
+import * as THREE from "three";
+import { RPC, getState as getPlayroomState } from "playroomkit";
+import { 
+    WeaponType,
+    WEAPON_SWAY_X_AMPLITUDE,
+    WEAPON_SWAY_Y_AMPLITUDE,
+    WEAPON_SWAY_X_SPEED,
+    WEAPON_SWAY_Y_SPEED,
+    WEAPON_OFFSET_X,
+    WEAPON_OFFSET_Y,
+    WEAPON_OFFSET_Z,
+    COLOR_WEAPON,
+    PLAYER_START_HEALTH,
+    DEFAULT_FOV
+} from "@/components/game/constants";
+import { useCombatStore } from "@/components/game/combatStore";
+import { useInventoryStore } from "@/components/game/inventoryStore";
+import { WEAPON_CONFIGS } from "@/components/game/weaponTypes";
+
+export const Weapon = () => {
+    const groupRef = useRef<THREE.Group>(null);
+    const { camera, scene } = useThree();
+    
+    // Inventory and weapon state
+    const { 
+        currentWeapon, 
+        isADS, 
+        switchWeapon, 
+        setADS, 
+        availableWeapons,
+        shoot: shootFromStore,
+        startReload,
+        finishReload,
+        updateReloadProgress,
+        isReloading,
+        setCooldown
+    } = useInventoryStore();
+    const weaponStats = WEAPON_CONFIGS[currentWeapon];
+    
+    // Recoil state
+    const [recoil, setRecoil] = useState(0);
+    
+    // Combat store for UI feedback
+    const { registerHit, setCooldown: setCombatCooldown } = useCombatStore();
+    
+    // Cooldown tracking
+    const lastShotTime = useRef(0);
+    const canShoot = useRef(true);
+    
+    // Mouse button state for continuous fire
+    const isMouseDown = useRef(false);
+    
+    // Reload timer
+    const reloadStartTime = useRef(0);
+    
+    // Clock time ref for consistent timing
+    const clockTimeRef = useRef(0);
+    
+    // Weapon switching (1, 2, 3 keys)
+    useEffect(() => {
+        const handleKeyDown = (e: KeyboardEvent) => {
+            if (e.key === '1' && availableWeapons.includes(WeaponType.PISTOL)) {
+                switchWeapon(WeaponType.PISTOL);
+            } else if (e.key === '2' && availableWeapons.includes(WeaponType.ASSAULT_RIFLE)) {
+                switchWeapon(WeaponType.ASSAULT_RIFLE);
+            } else if (e.key === '3' && availableWeapons.includes(WeaponType.SNIPER)) {
+                switchWeapon(WeaponType.SNIPER);
+            }
+        };
+        
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+    }, [switchWeapon, availableWeapons]);
+    
+    // Reload (R key)
+    useEffect(() => {
+        const handleKeyDown = (e: KeyboardEvent) => {
+            if (e.key === 'r' || e.key === 'R') {
+                startReload();
+            }
+        };
+        
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+    }, [startReload]);
+    
+    // ADS (right-click)
+    useEffect(() => {
+        const handleMouseDown = (e: MouseEvent) => {
+            if (e.button === 2) { // Right click
+                e.preventDefault();
+                setADS(true);
+            }
+        };
+        
+        const handleMouseUp = (e: MouseEvent) => {
+            if (e.button === 2) {
+                setADS(false);
+            }
+        };
+        
+        const handleContextMenu = (e: Event) => e.preventDefault();
+        
+        // Attach to window for consistent behavior during pointer lock
+        window.addEventListener('mousedown', handleMouseDown);
+        window.addEventListener('mouseup', handleMouseUp);
+        window.addEventListener('contextmenu', handleContextMenu);
+        
+        return () => {
+            window.removeEventListener('mousedown', handleMouseDown);
+            window.removeEventListener('mouseup', handleMouseUp);
+            window.removeEventListener('contextmenu', handleContextMenu);
+        };
+    }, [setADS]);
+
+    // Update camera FOV for ADS using useEffect
+    useEffect(() => {
+        if (camera instanceof THREE.PerspectiveCamera) {
+            const targetFov = isADS ? weaponStats.adsFov : DEFAULT_FOV;
+            
+            // Animate FOV change
+            let animationFrameId: number;
+            const animateFov = () => {
+                if (camera instanceof THREE.PerspectiveCamera) {
+                    const newFov = THREE.MathUtils.lerp(camera.fov, targetFov, 0.1);
+                    
+                    if (Math.abs(newFov - targetFov) > 0.01) {
+                        camera.fov = newFov;
+                        camera.updateProjectionMatrix();
+                        animationFrameId = requestAnimationFrame(animateFov);
+                    } else {
+                        camera.fov = targetFov;
+                        camera.updateProjectionMatrix();
+                    }
+                }
+            };
+            
+            animateFov();
+            
+            return () => {
+                if (animationFrameId) {
+                    cancelAnimationFrame(animationFrameId);
+                }
+            };
+        }
+    }, [isADS, weaponStats.adsFov, camera]);
+
+    // Track when reload starts
+    useEffect(() => {
+        if (isReloading) {
+            reloadStartTime.current = performance.now() / 1000;
+        }
+    }, [isReloading]);
+    
+    const shoot = useCallback(() => {
+        // Check cooldown and ammo
+        if (!canShoot.current) return;
+        
+        // Try to shoot (will fail if out of ammo or reloading)
+        const didShoot = shootFromStore();
+        if (!didShoot) return;
+        
+        canShoot.current = false;
+        // Use clock time from useFrame for consistency
+        lastShotTime.current = clockTimeRef.current;
+        
+        setRecoil(weaponStats.recoilForce);
+
+        // Raycast from camera
+        const raycaster = new THREE.Raycaster();
+        raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+        const intersects = raycaster.intersectObjects(scene.children, true);
+        
+        let hitTarget: THREE.Object3D | null = null;
+        
+        // Find first valid target (not the weapon itself, not the player)
+        for (const intersect of intersects) {
+            const obj = intersect.object;
+            
+            // Skip if it's part of the weapon group
+            if (groupRef.current && (obj === groupRef.current || obj.parent === groupRef.current)) {
+                continue;
+            }
+            
+            // Check if it's a target or player
+            if (obj.userData.onHit || obj.userData.playerId) {
+                hitTarget = obj;
+                break;
+            } else {
+                // We hit something else (wall/obstacle) - stop here, shot is blocked
+                console.log("Shot blocked by:", obj.type);
+                break;
+            }
+        }
+        
+        if (hitTarget) {
+            console.log("Raycast hit:", hitTarget.type, hitTarget.userData);
+            
+            if (hitTarget.userData.onHit) {
+                 hitTarget.userData.onHit();
+                 // Register hit for targets (always a "kill" since they get destroyed)
+                 registerHit(true);
+            }
+            else if (hitTarget.userData.playerId) {
+                console.log("Hit player:", hitTarget.userData.playerId);
+                const victimId = hitTarget.userData.playerId;
+                // Include attacker position for directional damage indicator
+                const attackerPos = { x: camera.position.x, y: camera.position.y, z: camera.position.z };
+                RPC.call("damage", { victimId, amount: weaponStats.damage, attackerPos }, RPC.Mode.ALL);
+                
+                // Check if this will be a kill (get victim's current health)
+                const players = getPlayroomState("players") || {};
+                const victimHealth = players[victimId]?.health ?? PLAYER_START_HEALTH;
+                const isKill = victimHealth - weaponStats.damage <= 0;
+                registerHit(isKill);
+            }
+        } else {
+             console.log("Missed or blocked");
+        }
+    }, [camera, scene, registerHit, weaponStats, shootFromStore]);
+
+    useFrame((state, delta) => {
+        if (!groupRef.current) return;
+        
+        // Store current clock time for shoot function
+        clockTimeRef.current = state.clock.getElapsedTime();
+
+        // Sync weapon position to camera
+        groupRef.current.position.copy(camera.position);
+        groupRef.current.quaternion.copy(camera.quaternion);
+
+        // Apply recoil offset
+        const weaponMesh = groupRef.current.children[0];
+        if (weaponMesh) {
+             // Sway (reduced when ADS or reloading)
+            const swayMultiplier = (isADS || isReloading) ? 0.2 : 1;
+            const t = state.clock.getElapsedTime();
+            
+            // Calculate target position based on ADS state
+            // When ADS: center the weapon (X=0, Y slightly lower)
+            // When not ADS: offset to the right side
+            const targetX = isADS ? 0 : WEAPON_OFFSET_X;
+            const targetY = isADS ? -0.2 : WEAPON_OFFSET_Y;
+            
+            // Smooth transition to target position
+            const currentX = weaponMesh.position.x;
+            const currentY = weaponMesh.position.y;
+            const lerpSpeed = 8; // Speed of ADS transition
+            
+            weaponMesh.position.x = THREE.MathUtils.lerp(
+                currentX,
+                targetX + Math.sin(t * WEAPON_SWAY_X_SPEED) * WEAPON_SWAY_X_AMPLITUDE * swayMultiplier,
+                delta * lerpSpeed
+            );
+            weaponMesh.position.y = THREE.MathUtils.lerp(
+                currentY,
+                targetY + Math.sin(t * WEAPON_SWAY_Y_SPEED) * WEAPON_SWAY_Y_AMPLITUDE * swayMultiplier,
+                delta * lerpSpeed
+            );
+            
+            // Recoil recovery
+            if (recoil > 0) {
+                setRecoil(Math.max(0, recoil - delta * weaponStats.recoilRecovery));
+            }
+            weaponMesh.position.z = WEAPON_OFFSET_Z + recoil;
+        }
+        
+        // Handle reload progress
+        if (isReloading) {
+            const currentTime = state.clock.getElapsedTime();
+            const elapsed = currentTime - reloadStartTime.current;
+            const progress = Math.min(elapsed / weaponStats.reloadTime, 1);
+            updateReloadProgress(progress);
+            
+            if (progress >= 1) {
+                finishReload();
+            }
+        }
+        
+        // Update cooldown and handle continuous fire
+        const currentTime = state.clock.getElapsedTime();
+        const timeSinceShot = currentTime - lastShotTime.current;
+        if (timeSinceShot >= weaponStats.cooldown) {
+            canShoot.current = true;
+            setCombatCooldown(0);
+            setCooldown(false); // Clear inventory cooldown
+            
+            // Continuous fire: shoot again if mouse is still down
+            if (isMouseDown.current && !isReloading) {
+                shoot();
+            }
+        } else {
+            // Update cooldown progress (1 = just shot, 0 = ready)
+            setCombatCooldown(1 - (timeSinceShot / weaponStats.cooldown));
+            setCooldown(true); // Set inventory cooldown
+        }
+    });
+
+    // Mouse event handlers for continuous fire
+    useEffect(() => {
+        const handleMouseDown = (e: MouseEvent) => {
+            // ONLY left-click (button 0) triggers shooting
+            if (e.button === 0) {
+                isMouseDown.current = true;
+                shoot(); // Fire first shot immediately
+            }
+        };
+        
+        const handleMouseUp = (e: MouseEvent) => {
+            if (e.button === 0) {
+                isMouseDown.current = false;
+            }
+        };
+        
+        window.addEventListener('mousedown', handleMouseDown);
+        window.addEventListener('mouseup', handleMouseUp);
+        return () => {
+            window.removeEventListener('mousedown', handleMouseDown);
+            window.removeEventListener('mouseup', handleMouseUp);
+        };
+    }, [shoot]);
+    
+    return (
+        <group ref={groupRef}>
+             {/* Gun Model (Simple Box) */}
+             <mesh position={[WEAPON_OFFSET_X, WEAPON_OFFSET_Y, WEAPON_OFFSET_Z]}>
+                <boxGeometry args={[0.1, 0.1, 0.5]} />
+                <meshStandardMaterial color={COLOR_WEAPON} />
+             </mesh>
+        </group>
+    );
+};
