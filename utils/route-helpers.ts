@@ -3,11 +3,13 @@
  */
 
 const PUBLIC_ROUTES = [
-  '/login',
+  '/',               // Landing page — unauthenticated home
+  '/login',          // Login page
+  '/signup',         // Sign-up page (if present)
   '/forgot-password',
   '/change-password',
-  '/auth/callback',
-  '_next',
+  '/auth/callback',  // Supabase OAuth callback
+  '_next',           // Next.js internals (belt-and-suspenders; matcher already excludes these)
   '/favicon.ico',
 ]
 

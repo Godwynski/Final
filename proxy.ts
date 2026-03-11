@@ -8,33 +8,55 @@ const rateLimiter = new RateLimiterMemory({
   duration: 1, // per 1 second
 });
 
+/**
+ * Fast cookie pre-check.
+ *
+ * Supabase stores the session in a cookie whose name starts with "sb-".
+ * If no such cookie exists, we KNOW the user is unauthenticated, so we
+ * can skip the round-trip to supabase.auth.getUser() entirely for
+ * non-protected routes — shaving ~150-200 ms off every cold anonymous hit.
+ */
+function hasSessionCookie(request: NextRequest): boolean {
+  for (const name of request.cookies.getAll().map((c: { name: string }) => c.name)) {
+    if (name.startsWith("sb-") && name.endsWith("-auth-token")) return true;
+  }
+  return false;
+}
+
 export async function proxy(request: NextRequest) {
+  // ── Rate limiting ────────────────────────────────────────────────────────
+  // Prefer the real client IP forwarded by Vercel / your load balancer.
+  // Falls back to x-real-ip, then the loopback address.
+  const clientIp =
+    (request.headers.get("x-forwarded-for") ?? "").split(",")[0].trim() ||
+    request.headers.get("x-real-ip") ||
+    "127.0.0.1";
+
   try {
-    // Simple IP-based rate limiting
-    const ip =
-      request.headers.get("x-forwarded-for") ||
-      request.headers.get("x-real-ip") ||
-      "127.0.0.1";
-    await rateLimiter.consume(ip);
+    await rateLimiter.consume(clientIp);
   } catch {
     return new NextResponse("Too Many Requests", { status: 429 });
   }
 
-  // OPTIMIZATION: Non-blocking session update for public/guest routes
   const pathname = request.nextUrl.pathname;
-  
+
+  // ── Non-protected routes ─────────────────────────────────────────────────
   if (!requiresSessionValidation(pathname)) {
-    // For public routes, update session async (fire-and-forget)
-    // This prevents blocking the request while session is validated
+    // Fast path: no session cookie → nothing to refresh, skip entirely.
+    if (!hasSessionCookie(request)) {
+      return NextResponse.next();
+    }
+
+    // Has a cookie but route is public → refresh async (fire-and-forget).
     updateSession(request).catch((error) => {
-      // Silent fail - session update is not critical for public routes
-      console.error('Background session update failed:', error);
+      console.error("Background session update failed:", error);
     });
-    
+
     return NextResponse.next();
   }
 
-  // For protected routes (dashboard, etc.), still wait for session validation
+  // ── Protected routes ─────────────────────────────────────────────────────
+  // Must await the full round-trip so redirects/auth checks work correctly.
   return await updateSession(request);
 }
 
